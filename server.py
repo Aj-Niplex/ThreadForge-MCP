@@ -25,7 +25,7 @@ load_dotenv()
 
 STORAGE_REPO = os.getenv("THREADFORGE_STORAGE_REPO", "save-data")
 STORAGE_ROOT = os.getenv("THREADFORGE_STORAGE_ROOT", "Chatbot MCP data")
-SERVER_VERSION = "v0.1.7"
+SERVER_VERSION = "v0.1.8"
 # Strip stray spaces/quotes: a token pasted into a settings page often carries them
 GITHUB_TOKEN = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip().strip('"').strip("'") or None
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -33,9 +33,10 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 # Top-tier model pool for random selection + fallback order
 # (Current Gemini models as of Oct 2026)
 TOP_TIER_MODELS = [
-    "gemini-2.5-flash",       # most reliable on this key/Horizon path
-    "gemini-3.8-flash",       # preferred when it responds; can timeout
-    "gemini-3.1-pro-preview", # fallback for harder tasks
+    "gemini-2.5-flash",       # verified working with this key (test_models)
+    "gemini-3.1-flash-lite",  # verified working with this key (test_models)
+    "gemini-3.8-flash",       # newer; often 503 high demand, kept as a fallback
+    "gemini-3.1-pro-preview", # needs v1beta; for harder tasks, may not be free-tier
 ]
 
 # Optional override without a code change: THREADFORGE_MODELS="model-a,model-b"
@@ -243,11 +244,12 @@ def save_thread(thread: dict) -> None:
 # ---------------------------------------------------------------------------
 
 def _genai_client(api_version: Optional[str] = None, timeout_s: Optional[float] = None):
-    """Gemini client. Set GEMINI_API_VERSION (e.g. v1beta) if preview models 404 on the default."""
+    """Gemini client. Defaults to v1beta (v1 rejects system instructions and has no preview models). Override with GEMINI_API_VERSION."""
     from google import genai
     from google.genai import types
 
-    version = api_version or os.getenv("GEMINI_API_VERSION") or None
+    # v1beta is required for system instructions and for preview models
+    version = api_version or os.getenv("GEMINI_API_VERSION") or "v1beta"
     opts: dict = {}
     if version:
         opts["api_version"] = version
@@ -443,7 +445,13 @@ def test_models(models: str = "") -> str:
         t0 = time.time()
         try:
             client = _genai_client(timeout_s=20)
-            resp = client.models.generate_content(model=name, contents="Reply with just the word OK.")
+            from google.genai import types
+
+            resp = client.models.generate_content(
+                model=name,
+                contents="Reply with just the word OK.",
+                config=types.GenerateContentConfig(system_instruction="Be terse."),
+            )
             text = (resp.text or "").strip()[:40]
             return f"- {name}: OK in {time.time() - t0:.1f}s ({text!r})"
         except Exception as e:
