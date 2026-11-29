@@ -25,7 +25,7 @@ load_dotenv()
 
 STORAGE_REPO = os.getenv("THREADFORGE_STORAGE_REPO", "save-data")
 STORAGE_ROOT = os.getenv("THREADFORGE_STORAGE_ROOT", "Chatbot MCP data")
-SERVER_VERSION = "v0.1.6"
+SERVER_VERSION = "v0.1.7"
 # Strip stray spaces/quotes: a token pasted into a settings page often carries them
 GITHUB_TOKEN = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip().strip('"').strip("'") or None
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -242,14 +242,19 @@ def save_thread(thread: dict) -> None:
 # Model calling (Gemini first; easy to extend)
 # ---------------------------------------------------------------------------
 
-def _genai_client(api_version: Optional[str] = None):
+def _genai_client(api_version: Optional[str] = None, timeout_s: Optional[float] = None):
     """Gemini client. Set GEMINI_API_VERSION (e.g. v1beta) if preview models 404 on the default."""
     from google import genai
     from google.genai import types
 
     version = api_version or os.getenv("GEMINI_API_VERSION") or None
+    opts: dict = {}
     if version:
-        return genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(api_version=version))
+        opts["api_version"] = version
+    if timeout_s:
+        opts["timeout"] = int(timeout_s * 1000)  # the SDK counts in milliseconds
+    if opts:
+        return genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(**opts))
     return genai.Client(api_key=GEMINI_API_KEY)
 
 
@@ -409,6 +414,44 @@ def chat(
         f"{reply}\n\n"
         f"---\n*Continue this conversation by calling `chat` again with the same thread_id.*"
     )
+
+
+# Extra names to probe in test_models (taken from list_models output for this key)
+CANDIDATE_MODELS = [
+    "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash",
+    "gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-flash-latest", "gemma-4-31b-it",
+]
+
+
+@mcp.tool()
+def test_models(models: str = "") -> str:
+    """
+    Send a tiny prompt to each model in parallel (20s limit each) and report OK or the
+    error plus the time taken. models: comma-separated names; empty = the configured
+    list plus a few newer candidates.
+    """
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not GEMINI_API_KEY:
+        return "GEMINI_API_KEY is not set."
+    names = [m.strip() for m in models.split(",") if m.strip()] or (
+        TOP_TIER_MODELS + [m for m in CANDIDATE_MODELS if m not in TOP_TIER_MODELS]
+    )
+
+    def probe(name: str) -> str:
+        t0 = time.time()
+        try:
+            client = _genai_client(timeout_s=20)
+            resp = client.models.generate_content(model=name, contents="Reply with just the word OK.")
+            text = (resp.text or "").strip()[:40]
+            return f"- {name}: OK in {time.time() - t0:.1f}s ({text!r})"
+        except Exception as e:
+            return f"- {name}: FAIL in {time.time() - t0:.1f}s - {_redact(e)[:140]}"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(probe, names))
+    return "# Model test (tiny prompt, 20s limit each)\n\n" + "\n".join(results)
 
 
 @mcp.tool()
