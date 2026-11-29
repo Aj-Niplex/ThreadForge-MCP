@@ -25,7 +25,7 @@ load_dotenv()
 
 STORAGE_REPO = os.getenv("THREADFORGE_STORAGE_REPO", "save-data")
 STORAGE_ROOT = os.getenv("THREADFORGE_STORAGE_ROOT", "Chatbot MCP data")
-SERVER_VERSION = "v0.1.5"
+SERVER_VERSION = "v0.1.6"
 # Strip stray spaces/quotes: a token pasted into a settings page often carries them
 GITHUB_TOKEN = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip().strip('"').strip("'") or None
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -242,6 +242,22 @@ def save_thread(thread: dict) -> None:
 # Model calling (Gemini first; easy to extend)
 # ---------------------------------------------------------------------------
 
+def _genai_client(api_version: Optional[str] = None):
+    """Gemini client. Set GEMINI_API_VERSION (e.g. v1beta) if preview models 404 on the default."""
+    from google import genai
+    from google.genai import types
+
+    version = api_version or os.getenv("GEMINI_API_VERSION") or None
+    if version:
+        return genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(api_version=version))
+    return genai.Client(api_key=GEMINI_API_KEY)
+
+
+def _redact(e: Exception) -> str:
+    """Error text with the Gemini key hidden, safe to show in replies."""
+    return str(e).replace(GEMINI_API_KEY or "\0", "***")
+
+
 def call_model(model: str, messages: list[dict], system: str = "") -> str:
     """Call the selected model. Currently Gemini via google-genai."""
     if not GEMINI_API_KEY:
@@ -250,7 +266,7 @@ def call_model(model: str, messages: list[dict], system: str = "") -> str:
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    client = _genai_client()
 
     # Convert OpenAI-style messages to Gemini contents
     history = []
@@ -284,16 +300,17 @@ def choose_model(preferred: Optional[str] = None) -> list[str]:
 def call_with_fallback(messages: list[dict], preferred: Optional[str] = None, system: str = "") -> tuple[str, str]:
     """Try models in order until one succeeds. Returns (reply, model_used)."""
     models = choose_model(preferred)
-    last_error = None
+    errors: list[str] = []
     for model in models:
         try:
             reply = call_model(model, messages, system=system)
             if reply and reply.strip():
                 return reply, model
+            errors.append(f"{model}: empty reply")
         except Exception as e:
-            last_error = e
+            errors.append(f"{model}: {_redact(e)[:160]}")
             continue
-    raise RuntimeError(f"All models failed. Last error: {last_error}")
+    raise RuntimeError("All models failed. " + " | ".join(errors))
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +409,32 @@ def chat(
         f"{reply}\n\n"
         f"---\n*Continue this conversation by calling `chat` again with the same thread_id.*"
     )
+
+
+@mcp.tool()
+def list_models() -> str:
+    """
+    List the Gemini models this server's API key can actually use for chat, for each API
+    version (v1 and v1beta). Use it to pick working names for THREADFORGE_MODELS.
+    """
+    if not GEMINI_API_KEY:
+        return "GEMINI_API_KEY is not set."
+    out = ["# Gemini models that support generateContent", ""]
+    for version in ("v1", "v1beta"):
+        try:
+            client = _genai_client(version)
+            names = []
+            for m in client.models.list():
+                actions = getattr(m, "supported_actions", None) or []
+                if "generateContent" in actions:
+                    names.append((m.name or "").replace("models/", ""))
+            out.append(f"## {version} ({len(names)})")
+            out.extend(f"- {n}" for n in sorted(names))
+        except Exception as e:
+            out.append(f"## {version}: error {_redact(e)[:200]}")
+        out.append("")
+    out.append(f"Currently configured order: {', '.join(TOP_TIER_MODELS)}")
+    return "\n".join(out)
 
 
 @mcp.tool()
