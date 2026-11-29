@@ -25,7 +25,9 @@ load_dotenv()
 
 STORAGE_REPO = os.getenv("THREADFORGE_STORAGE_REPO", "save-data")
 STORAGE_ROOT = os.getenv("THREADFORGE_STORAGE_ROOT", "Chatbot MCP data")
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+SERVER_VERSION = "v0.1.5"
+# Strip stray spaces/quotes: a token pasted into a settings page often carries them
+GITHUB_TOKEN = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip().strip('"').strip("'") or None
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 # Top-tier model pool for random selection + fallback order
@@ -36,7 +38,12 @@ TOP_TIER_MODELS = [
     "gemini-3.1-pro-preview", # fallback for harder tasks
 ]
 
-CHEAP_COMPRESS_MODEL = "gemini-2.5-flash"
+# Optional override without a code change: THREADFORGE_MODELS="model-a,model-b"
+_models_override = [m.strip() for m in os.getenv("THREADFORGE_MODELS", "").split(",") if m.strip()]
+if _models_override:
+    TOP_TIER_MODELS = _models_override
+
+CHEAP_COMPRESS_MODEL = _models_override[0] if _models_override else "gemini-2.5-flash"
 
 mcp = FastMCP(
     name="ThreadForge",
@@ -71,6 +78,21 @@ def _gh_headers() -> dict[str, str]:
     return h
 
 
+def _check_github(r: "httpx.Response") -> None:
+    """Raise a clear error for GitHub auth problems, otherwise the normal HTTP error."""
+    if r.status_code == 401:
+        raise RuntimeError(
+            "GitHub rejected the token (401 Bad credentials). GITHUB_TOKEN on this server "
+            "is expired, revoked, mistyped, or the server has not restarted since it was changed."
+        )
+    if r.status_code == 403:
+        raise RuntimeError(
+            "GitHub refused the request (403). The token is valid but lacks permission "
+            "(needs Contents: read and write on the storage repo) or hit a rate limit."
+        )
+    r.raise_for_status()
+
+
 def _gh_get_file(path: str) -> Optional[dict]:
     """Return {content, sha} or None if not found."""
     url = f"{GITHUB_API}/repos/{OWNER}/{STORAGE_REPO}/contents/{path}"
@@ -78,7 +100,7 @@ def _gh_get_file(path: str) -> Optional[dict]:
         r = client.get(url, headers=_gh_headers())
         if r.status_code == 404:
             return None
-        r.raise_for_status()
+        _check_github(r)
         data = r.json()
         import base64
         content = base64.b64decode(data["content"]).decode("utf-8")
@@ -96,7 +118,7 @@ def _gh_put_file(path: str, content: str, message: str, sha: Optional[str] = Non
         body["sha"] = sha
     with httpx.Client(timeout=30) as client:
         r = client.put(url, headers=_gh_headers(), json=body)
-        r.raise_for_status()
+        _check_github(r)
 
 
 def _gh_delete_file(path: str, message: str, sha: str) -> None:
@@ -104,7 +126,7 @@ def _gh_delete_file(path: str, message: str, sha: str) -> None:
     body = {"message": message, "sha": sha}
     with httpx.Client(timeout=30) as client:
         r = client.request("DELETE", url, headers=_gh_headers(), json=body)
-        r.raise_for_status()
+        _check_github(r)
 
 
 def _gh_list_dir(path: str) -> list[dict]:
@@ -114,7 +136,7 @@ def _gh_list_dir(path: str) -> list[dict]:
         r = client.get(url, headers=_gh_headers())
         if r.status_code == 404:
             return []
-        r.raise_for_status()
+        _check_github(r)
         data = r.json()
         return data if isinstance(data, list) else []
 
@@ -366,10 +388,38 @@ def chat(
     return (
         f"**Thread ID:** `{thread_id}`\n"
         f"**Model:** `{used_model}`\n"
-        f"**Server:** `v0.1.4`\n\n"
+        f"**Server:** `{SERVER_VERSION}`\n\n"
         f"{reply}\n\n"
         f"---\n*Continue this conversation by calling `chat` again with the same thread_id.*"
     )
+
+
+@mcp.tool()
+def health() -> str:
+    """
+    Check ThreadForge itself: server version, which settings are present, and whether
+    the GitHub token can actually read the storage repo. Safe and read-only.
+    """
+    lines = [f"# ThreadForge health ({SERVER_VERSION})", ""]
+    lines.append(f"- GEMINI_API_KEY set: {'yes' if GEMINI_API_KEY else 'NO'}")
+    lines.append(f"- GITHUB_TOKEN set: {'yes' if GITHUB_TOKEN else 'NO'}")
+    lines.append(f"- Storage: {OWNER}/{STORAGE_REPO} / {STORAGE_ROOT}")
+    lines.append(f"- Models (in order): {', '.join(TOP_TIER_MODELS)}")
+    try:
+        with httpx.Client(timeout=15) as client:
+            r = client.get(f"{GITHUB_API}/repos/{OWNER}/{STORAGE_REPO}", headers=_gh_headers())
+        if r.status_code == 200:
+            perms = r.json().get("permissions", {})
+            lines.append(f"- GitHub storage repo: OK (push={perms.get('push')})")
+        elif r.status_code == 401:
+            lines.append("- GitHub storage repo: FAIL 401 - token rejected (expired, revoked or mistyped, or server not restarted after changing it)")
+        elif r.status_code == 404:
+            lines.append("- GitHub storage repo: FAIL 404 - token cannot see the repo (no token, or this repo was not granted to it)")
+        else:
+            lines.append(f"- GitHub storage repo: FAIL {r.status_code}")
+    except Exception as e:
+        lines.append(f"- GitHub storage repo: error {e}")
+    return "\n".join(lines)
 
 
 @mcp.tool()
@@ -381,7 +431,7 @@ def list_threads(limit: int = 20) -> str:
         r = client.get(url, headers=_gh_headers())
         if r.status_code == 404:
             return "No threads found yet. Start one with the `chat` tool."
-        r.raise_for_status()
+        _check_github(r)
         items = r.json()
 
     dirs = [i["name"] for i in items if i["type"] == "dir"]
